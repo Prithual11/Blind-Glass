@@ -1,0 +1,16 @@
+# Secrets & virtual environments
+python/.env
+.env
+.venv/
+python/.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# macOS
+.DS_Store
+
+# Optional local songs folder
+python/songs/

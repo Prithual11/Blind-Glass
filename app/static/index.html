@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#090d16" />
+  <title>evo11 — Smart Blind Glasses</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/icon.svg" alt="evo11 icon" class="brand-icon" />
+      <div>
+        <h1>evo11</h1>
+        <p class="subtitle">Smart Vision &amp; Mobility Companion</p>
+      </div>
+    </div>
+
+    <div class="status-pills">
+      <span id="espStatus" class="pill pill-muted">ESP32: Offline</span>
+      <span id="scanBadge" class="pill pill-live">Scanning</span>
+      <button id="muteBtn" class="btn btn-pill" type="button" aria-label="Toggle voice mute">
+        Voice ON
+      </button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <!-- Camera & Detection View -->
+    <section class="card video-card">
+      <div class="card-head">
+        <h2>Live Glass Vision</h2>
+        <div class="segmented" role="group" aria-label="Camera source">
+          <button class="seg-btn active" data-source="webcam" type="button">Mac Cam</button>
+          <button class="seg-btn" data-source="esp32" type="button">ESP32-CAM</button>
+          <button class="seg-btn" data-source="phone" type="button">Phone Cam</button>
+          <button class="seg-btn" data-source="off" type="button">Off</button>
+        </div>
+      </div>
+
+      <div class="video-wrap">
+        <img id="videoStream" src="/video_feed" alt="Live camera stream with object detections" />
+        <video id="phoneVideo" autoplay playsinline muted class="hidden"></video>
+        <canvas id="phoneCanvas" class="hidden"></canvas>
+        <div id="directionBanner" class="direction-banner hidden">GO RIGHT</div>
+      </div>
+
+      <div class="vision-output" aria-live="polite">
+        <div class="seeing-box">
+          <span class="label">WHAT I SEE</span>
+          <p id="seeingText">Starting camera...</p>
+        </div>
+        <div class="do-box" id="doBox">
+          <span class="label">GUIDANCE</span>
+          <p id="doText">—</p>
+        </div>
+      </div>
+
+      <div class="chips-row">
+        <span class="label">OBJECTS:</span>
+        <div id="objectsList" class="chips"></div>
+      </div>
+      <p id="errorText" class="error-line hidden"></p>
+
+      <div class="action-bar">
+        <button id="toggleScanBtn" class="btn btn-primary" type="button">Pause Scan</button>
+        <button id="scanNowBtn" class="btn" type="button">Scan Now</button>
+        <button id="readTextBtn" class="btn" type="button">Read Text (OCR)</button>
+      </div>
+
+      <form id="findForm" class="inline-form">
+        <input id="findInput" type="text" placeholder="Find an item (e.g., pen, keys, bottle)..." />
+        <button class="btn btn-accent" type="submit">Find</button>
+      </form>
+    </section>
+
+    <!-- Right Column: Haptics, Song Mode & Spotify, Settings -->
+    <aside class="sidebar">
+      <!-- Haptic Feedback -->
+      <section class="card">
+        <div class="card-head">
+          <h2>Haptic Motors</h2>
+          <span id="motorBadge" class="pill pill-muted">OFF</span>
+        </div>
+        <div class="motor-visual">
+          <div id="leftMotorLight" class="motor-node">LEFT (GPIO 13)</div>
+          <div id="rightMotorLight" class="motor-node">RIGHT (GPIO 14)</div>
+        </div>
+        <div class="btn-row">
+          <button class="btn" data-vibrate="left" type="button">Buzz Left</button>
+          <button class="btn" data-vibrate="both" type="button">Buzz Both</button>
+          <button class="btn" data-vibrate="right" type="button">Buzz Right</button>
+        </div>
+      </section>
+
+      <!-- Song Mode & Spotify -->
+      <section class="card">
+        <div class="card-head">
+          <h2>Song Mode &amp; Spotify</h2>
+          <button id="songModeBtn" class="btn btn-toggle" type="button">Song Mode: OFF</button>
+        </div>
+        <p class="helper">
+          In Song Mode, normal objects stay quiet so music plays uninterrupted—only obstacles speak and duck Spotify volume.
+        </p>
+        <div class="now-playing">
+          <span class="label">NOW PLAYING</span>
+          <strong id="trackLabel">Spotify</strong>
+        </div>
+        <div class="btn-row">
+          <button id="spPrevBtn" class="btn" type="button">Prev</button>
+          <button id="spPlayBtn" class="btn btn-accent" type="button">Play / Pause</button>
+          <button id="spNextBtn" class="btn" type="button">Next</button>
+        </div>
+        <form id="spotifyForm" class="inline-form">
+          <input id="spotifyQuery" type="text" placeholder="Song name or Spotify link..." />
+          <button class="btn" type="submit">Play</button>
+        </form>
+      </section>
+
+      <!-- Settings -->
+      <section class="card">
+        <div class="card-head">
+          <h2>Glass Settings</h2>
+        </div>
+
+        <div class="setting-row">
+          <label for="rateRange">Voice Speed: <span id="rateVal">240</span> wpm</label>
+          <input id="rateRange" type="range" min="160" max="300" step="10" value="240" />
+        </div>
+
+        <div class="setting-row">
+          <label for="intervalRange">Scan Delay: <span id="intervalVal">0.25</span>s</label>
+          <input id="intervalRange" type="range" min="0.15" max="2.5" step="0.05" value="0.25" />
+        </div>
+
+        <div class="check-row">
+          <label><input id="boxesCheck" type="checkbox" checked /> Object bounding boxes</label>
+          <label><input id="browserTtsCheck" type="checkbox" /> Speak in browser (Phone)</label>
+        </div>
+
+        <form id="settingsForm" class="stack-form">
+          <label>
+            <span>ESP32-CAM IP</span>
+            <input id="espIpInput" type="text" value="192.168.4.1" />
+          </label>
+          <label>
+            <span>Gemini Vision Model</span>
+            <select id="modelSelect">
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Fastest)</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+              <option value="gemma-4-26b-a4b-it">gemma-4-26b-a4b-it</option>
+            </select>
+          </label>
+          <label>
+            <span>Gemini API Key (leave blank to keep current)</span>
+            <input id="apiKeyInput" type="password" placeholder="Paste new API key..." />
+          </label>
+          <button class="btn btn-primary" type="submit">Save Settings</button>
+          <span id="saveMsg" class="helper"></span>
+        </form>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
