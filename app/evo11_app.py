@@ -147,6 +147,8 @@ class Evo11Engine:
     def _load_yolo_bg(self) -> None:
         if os.getenv("DISABLE_YOLO", "").lower() in ("1", "true", "yes"):
             return
+        if os.getenv("RENDER") and os.getenv("FORCE_YOLO", "").lower() not in ("1", "true", "yes"):
+            return
         weights = ROOT_DIR / "yolo11n.pt"
         if not weights.is_file():
             return
