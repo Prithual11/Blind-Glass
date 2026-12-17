@@ -113,3 +113,4 @@ For each motor:
 ## Flashing Firmware & 3D Printing
 - **Firmware:** Open `firmware/glasses_cam/glasses_cam.ino` in Arduino IDE, select `AI Thinker ESP32-CAM` (`Huge APP 3MB No OTA`), and upload via `ESP32-CAM-MB`.
 - **3D Frame:** Open `cad/blind_glasses.scad` in OpenSCAD. Set `part` to `"assembled"`, `"front"`, `"left_arm"`, `"right_arm"`, `"pod_lid"`, or `"camera_lid"` to export STLs.
+# Blind-Glass
