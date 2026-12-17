@@ -44,6 +44,7 @@ let lastCloudCheck = 0;
 let forceCloudNext = false;
 let lastBrowserSpoken = "";
 let lastBrowserSpeakAt = 0;
+let lastRecognizedPerson = null;
 let currentState = {};
 
 async function postJson(url, data) {
@@ -133,7 +134,15 @@ function renderState(s) {
     btn.classList.toggle("active", btn.dataset.source === mode);
   });
 
-  if (s.speak_now && s.browser_tts && !s.muted && s.spoken_text) {
+  if (s.recognized_people && s.recognized_people.length) {
+    const known = s.recognized_people.find((p) => p.known);
+    if (known) {
+      lastRecognizedPerson = { name: known.name, position: known.position || "ahead", at: performance.now() };
+      if (!s.muted && s.browser_tts) {
+        speakInBrowser(`${known.name} is ${known.position || "ahead"}`, true);
+      }
+    }
+  } else if (s.speak_now && s.browser_tts && !s.muted && s.spoken_text) {
     speakInBrowser(s.spoken_text);
   }
 
@@ -257,7 +266,13 @@ function analyzePredictionsLocally(preds, vw, vh) {
   }
 
   const uniqueLabels = [...new Set(objects.map((o) => o.label))].slice(0, 3);
-  const seeing = uniqueLabels.length ? uniqueLabels.join(", ") : "Path looks clear";
+  const freshPerson = lastRecognizedPerson && (performance.now() - lastRecognizedPerson.at < 4000)
+    ? lastRecognizedPerson
+    : null;
+  let seeing = uniqueLabels.length ? uniqueLabels.join(", ") : "Path looks clear";
+  if (freshPerson && hasPerson) {
+    seeing = `${freshPerson.name} ${freshPerson.position}`;
+  }
   const spoken = hasObstacle ? `${seeing}, ${action}` : seeing;
 
   // Update UI immediately without waiting for cloud
@@ -318,7 +333,7 @@ async function phoneTick() {
 
       const now = performance.now();
       const hasSavedPeople = (currentState.people || []).length > 0;
-      if (forceCloudNext || (hasPerson && hasSavedPeople && now - lastCloudCheck >= 2500)) {
+      if (forceCloudNext || (hasPerson && hasSavedPeople && now - lastCloudCheck >= 1500)) {
         forceCloudNext = false;
         lastCloudCheck = now;
         sendPhoneFrameOnce();
