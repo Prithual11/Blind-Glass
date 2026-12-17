@@ -33,6 +33,7 @@ const uploadPersonInput = document.getElementById("uploadPersonInput");
 const personMsg = document.getElementById("personMsg");
 const peopleList = document.getElementById("peopleList");
 const peopleCount = document.getElementById("peopleCount");
+const togglePeopleBtn = document.getElementById("togglePeopleBtn");
 
 const FACE_MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model";
 const LOCAL_FACES_KEY = "evo11_faces_v1";
@@ -791,6 +792,12 @@ uploadPersonInput.addEventListener("change", async () => {
     img.src = reader.result;
   };
   reader.readAsDataURL(file);
+});
+
+togglePeopleBtn.addEventListener("click", () => {
+  const isHidden = peopleList.classList.toggle("hidden");
+  togglePeopleBtn.textContent = isHidden ? "Show saved people" : "Hide saved people";
+  togglePeopleBtn.setAttribute("aria-expanded", String(!isHidden));
 });
 
 // Preload face recognition models in background and render saved people immediately
