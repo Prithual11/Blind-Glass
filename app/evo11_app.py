@@ -205,9 +205,9 @@ class Evo11Engine:
             person_boxes_norm=person_boxes if person_boxes else None,
         )
 
-        # Overlay recognized person names onto object boxes for display
+        # Overlay recognized person/face boxes onto object boxes for display
         for p in people:
-            tag = f"{p['name']} ({p['position']})" if p["known"] else "Unknown person"
+            tag = f"{p['name']} ({p['position']})" if p["known"] else "Face (Unknown)"
             objects.append(DetectedObject(label=tag, box_2d=p["box_2d"]))
 
         if not self._yolo_ready and not people:
@@ -414,6 +414,7 @@ class Evo11Engine:
         task_mode: str = "guide",
         query: str = "",
         force_speak: bool = False,
+        people: list[dict] | None = None,
     ) -> SceneReport:
         if self.client is None:
             raise RuntimeError("Missing GEMINI_API_KEY. Set it in evo11 Settings.")
@@ -423,11 +424,12 @@ class Evo11Engine:
         last_exc: Exception | None = None
 
         def _on_early(early_rep: SceneReport) -> None:
-            self.latest_report = early_rep
-            self.trigger_vibration(early_rep.vibration, 400 if early_rep.urgent else 250)
-            self._maybe_speak(early_rep, force_speak=force_speak)
+            merged = self._merge_people_into_report(early_rep, people or [], announce=False)
+            self.latest_report = merged
+            self.trigger_vibration(merged.vibration, 400 if merged.urgent else 250)
+            self._maybe_speak(merged, force_speak=force_speak)
             self._broadcast(
-                {"speak_now": force_speak or (not self.song_mode) or early_rep.has_obstacle}
+                {"speak_now": force_speak or (not self.song_mode) or merged.has_obstacle}
             )
 
         for candidate in ordered:
@@ -447,16 +449,21 @@ class Evo11Engine:
                 last_exc = exc
         raise last_exc if last_exc else RuntimeError("All vision models failed")
 
-    def _merge_people_into_report(self, rep: SceneReport, people: list[dict]) -> SceneReport:
+    def _merge_people_into_report(
+        self,
+        rep: SceneReport,
+        people: list[dict],
+        announce: bool = True,
+    ) -> SceneReport:
         if not people:
             return rep
         known_hits = [p for p in people if p["known"]]
         for p in people:
-            tag = f"{p['name']} ({p['position']})" if p["known"] else "Unknown person"
+            tag = f"{p['name']} ({p['position']})" if p["known"] else "Face (Unknown)"
             rep.objects.append(DetectedObject(label=tag, box_2d=p["box_2d"]))
         if known_hits:
             first = known_hits[0]
-            if self.people_recognizer.should_announce(first["name"], cooldown_sec=15.0):
+            if not announce or self.people_recognizer.should_announce(first["name"], cooldown_sec=12.0):
                 rep.seeing = f"{first['name']} {first['position']}. {rep.seeing}"
                 rep.spoken_text = f"{first['name']} is {first['position']}"
         return rep
@@ -511,9 +518,9 @@ class Evo11Engine:
         self._broadcast()
         try:
             force_speak = task_mode != "guide"
-            rep = self._analyze_jpeg(jpeg_bytes, task_mode, query, force_speak=force_speak)
+            rep = self._analyze_jpeg(jpeg_bytes, task_mode, query, force_speak=force_speak, people=people)
             self._last_gemini_scan = now
-            rep = self._merge_people_into_report(rep, people)
+            rep = self._merge_people_into_report(rep, people, announce=False)
             self.latest_report = rep
             self.last_error = ""
             self.trigger_vibration(rep.vibration, 400 if rep.urgent else 250)
@@ -578,7 +585,7 @@ class Evo11Engine:
             with self.lock:
                 self.latest_frame = frame.copy()
 
-            annotated = draw_boxes(frame.copy(), self.latest_report)
+            annotated = draw_boxes(frame.copy(), self.latest_report) if self.with_boxes else frame.copy()
             ok_jpg, enc = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
             if ok_jpg:
                 with self.lock:
@@ -651,9 +658,9 @@ class Evo11Engine:
                 ok, jpg = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 55])
                 if ok:
                     force_voice = task_mode != "guide"
-                    rep = self._analyze_jpeg(jpg.tobytes(), task_mode, query, force_speak=force_voice)
+                    rep = self._analyze_jpeg(jpg.tobytes(), task_mode, query, force_speak=force_voice, people=people)
                     self._last_gemini_scan = now
-                    rep = self._merge_people_into_report(rep, people)
+                    rep = self._merge_people_into_report(rep, people, announce=False)
                     self.latest_report = rep
                     self.last_error = ""
                     self.trigger_vibration(rep.vibration, 400 if rep.urgent else 250)

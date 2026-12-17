@@ -433,8 +433,17 @@ body {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 999px;
-  padding: 5px 10px;
+  padding: 4px 10px 4px 5px;
   font-size: 0.82rem;
+}
+
+.person-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid var(--cyan);
+  flex-shrink: 0;
 }
 
 .person-del {

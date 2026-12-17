@@ -34,18 +34,65 @@ const personMsg = document.getElementById("personMsg");
 const peopleList = document.getElementById("peopleList");
 const peopleCount = document.getElementById("peopleCount");
 
+const FACE_MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model";
+const LOCAL_FACES_KEY = "evo11_faces_v1";
+
 let phoneStream = null;
 let phoneTimer = null;
 let phoneSending = false;
 let phoneDetecting = false;
 let cocoModel = null;
 let cocoLoading = false;
+let faceModelsReady = false;
+let faceModelsLoading = false;
+let faceMatcher = null;
+let lastFaceCheckAt = 0;
+let lastBrowserFaces = [];
+let lastBrowserFacesAt = 0;
 let lastCloudCheck = 0;
 let forceCloudNext = false;
 let lastBrowserSpoken = "";
 let lastBrowserSpeakAt = 0;
+let lastAnnouncedPeople = {};
 let lastRecognizedPerson = null;
+let cloudOverlayUntil = 0;
 let currentState = {};
+
+function loadLocalFaces() {
+  try {
+    const raw = localStorage.getItem(LOCAL_FACES_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalFaces(db) {
+  try {
+    localStorage.setItem(LOCAL_FACES_KEY, JSON.stringify(db));
+  } catch (err) {
+    console.warn("Could not persist faces in localStorage:", err);
+  }
+  rebuildFaceMatcher(db);
+}
+
+function rebuildFaceMatcher(db = loadLocalFaces()) {
+  if (!faceModelsReady || typeof faceapi === "undefined") {
+    faceMatcher = null;
+    return;
+  }
+  const labeled = [];
+  Object.entries(db).forEach(([name, entry]) => {
+    const descs = (entry.descriptors || [])
+      .filter((d) => Array.isArray(d) && d.length === 128)
+      .map((d) => new Float32Array(d));
+    if (descs.length) {
+      labeled.push(new faceapi.LabeledFaceDescriptors(name, descs));
+    }
+  });
+  faceMatcher = labeled.length ? new faceapi.FaceMatcher(labeled, 0.56) : null;
+}
 
 async function postJson(url, data) {
   const res = await fetch(url, {
@@ -72,24 +119,26 @@ function speakInBrowser(text, urgent = false) {
 function renderState(s) {
   currentState = s;
 
-  seeingText.textContent = s.seeing || "Waiting...";
-  doText.textContent = s.action || "—";
-  doBox.classList.toggle("obstacle", Boolean(s.has_obstacle));
+  if (!phoneStream || !cocoModel || performance.now() < cloudOverlayUntil) {
+    seeingText.textContent = s.seeing || "Waiting...";
+    doText.textContent = s.action || "—";
+    doBox.classList.toggle("obstacle", Boolean(s.has_obstacle));
 
-  if (s.has_obstacle && s.action && s.action !== "—") {
-    directionBanner.textContent = s.action.toUpperCase();
-    directionBanner.classList.remove("hidden");
-  } else {
-    directionBanner.classList.add("hidden");
+    if (s.has_obstacle && s.action && s.action !== "—") {
+      directionBanner.textContent = s.action.toUpperCase();
+      directionBanner.classList.remove("hidden");
+    } else {
+      directionBanner.classList.add("hidden");
+    }
+
+    objectsList.innerHTML = "";
+    (s.objects || []).forEach((obj) => {
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.textContent = obj.label;
+      objectsList.appendChild(chip);
+    });
   }
-
-  objectsList.innerHTML = "";
-  (s.objects || []).forEach((obj) => {
-    const chip = document.createElement("span");
-    chip.className = "chip";
-    chip.textContent = obj.label;
-    objectsList.appendChild(chip);
-  });
 
   if (s.last_error) {
     errorText.textContent = s.last_error;
@@ -139,30 +188,69 @@ function renderState(s) {
     if (known) {
       lastRecognizedPerson = { name: known.name, position: known.position || "ahead", at: performance.now() };
       if (!s.muted && s.browser_tts) {
-        speakInBrowser(`${known.name} is ${known.position || "ahead"}`, true);
+        const prevAt = lastAnnouncedPeople[known.name] || 0;
+        if (performance.now() - prevAt >= 12000) {
+          lastAnnouncedPeople[known.name] = performance.now();
+          speakInBrowser(`${known.name} is ${known.position || "ahead"}`, true);
+        }
       }
     }
-  } else if (s.speak_now && s.browser_tts && !s.muted && s.spoken_text) {
-    speakInBrowser(s.spoken_text);
+  } else if (s.speak_now && s.browser_tts && !s.muted && s.spoken_text && (!phoneStream || !cocoModel || performance.now() < cloudOverlayUntil)) {
+    speakInBrowser(s.spoken_text, performance.now() < cloudOverlayUntil);
   }
 
   renderPeopleList(s.people || []);
 }
 
-function renderPeopleList(people) {
-  peopleCount.textContent = `${people.length} Saved`;
+function renderPeopleList(serverPeople = currentState.people || []) {
+  const localDb = loadLocalFaces();
+  const merged = new Map();
+
+  (serverPeople || []).forEach((p) => {
+    merged.set(p.name, {
+      name: p.name,
+      samples: p.samples || 1,
+      thumbnail: p.thumbnail || "",
+      browserReady: false,
+    });
+  });
+
+  Object.entries(localDb).forEach(([name, entry]) => {
+    const prev = merged.get(name);
+    const descCount = (entry.descriptors || []).length;
+    merged.set(name, {
+      name,
+      samples: Math.max(descCount, prev ? prev.samples : 0),
+      thumbnail: entry.thumbnail || (prev ? prev.thumbnail : ""),
+      browserReady: descCount > 0,
+    });
+  });
+
+  const items = Array.from(merged.values()).sort((a, b) => a.name.localeCompare(b.name));
+  peopleCount.textContent = `${items.length} Saved`;
   peopleList.innerHTML = "";
-  people.forEach((p) => {
+
+  items.forEach((p) => {
     const tag = document.createElement("span");
     tag.className = "person-tag";
+    if (p.thumbnail) {
+      const img = document.createElement("img");
+      img.src = p.thumbnail;
+      img.alt = p.name;
+      img.className = "person-avatar";
+      tag.appendChild(img);
+    }
     const label = document.createElement("span");
-    label.textContent = `${p.name} (${p.samples})`;
+    label.textContent = (p.browserReady || p.thumbnail) ? `${p.name} (${p.samples})` : `${p.name} (re-capture)`;
     const del = document.createElement("button");
     del.type = "button";
     del.className = "person-del";
     del.title = `Remove ${p.name}`;
     del.textContent = "×";
     del.addEventListener("click", async () => {
+      const db = loadLocalFaces();
+      delete db[p.name];
+      saveLocalFaces(db);
       const res = await postJson("/api/people/delete", { name: p.name });
       renderPeopleList(res.people || []);
     });
@@ -181,6 +269,7 @@ async function stopPhoneCam() {
     phoneStream.getTracks().forEach((t) => t.stop());
     phoneStream = null;
   }
+  lastBrowserFaces = [];
   phoneVideo.classList.add("hidden");
   phoneOverlay.classList.add("hidden");
   videoStream.classList.remove("hidden");
@@ -200,9 +289,84 @@ async function ensureCocoModel() {
   }
 }
 
-function drawPhoneDetections(preds, vw, vh) {
-  phoneOverlay.width = vw;
-  phoneOverlay.height = vh;
+async function ensureFaceModels() {
+  if (faceModelsReady) return true;
+  if (typeof faceapi === "undefined") return false;
+  if (faceModelsLoading) {
+    for (let i = 0; i < 60; i++) {
+      if (faceModelsReady) return true;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return faceModelsReady;
+  }
+  faceModelsLoading = true;
+  try {
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(FACE_MODEL_URL),
+      faceapi.nets.faceLandmark68TinyNet.loadFromUri(FACE_MODEL_URL),
+      faceapi.nets.faceRecognitionNet.loadFromUri(FACE_MODEL_URL),
+    ]);
+    faceModelsReady = true;
+    rebuildFaceMatcher();
+    return true;
+  } catch (err) {
+    console.warn("FaceAPI model load failed:", err);
+    return false;
+  } finally {
+    faceModelsLoading = false;
+  }
+}
+
+function makeFaceThumbnailFromSource(source, box) {
+  const sw = source.videoWidth || source.naturalWidth || source.width || 640;
+  const sh = source.videoHeight || source.naturalHeight || source.height || 480;
+  const padX = box.width * 0.25;
+  const padY = box.height * 0.25;
+  const sx = Math.max(0, Math.floor(box.x - padX));
+  const sy = Math.max(0, Math.floor(box.y - padY));
+  const ex = Math.min(sw, Math.ceil(box.x + box.width + padX));
+  const ey = Math.min(sh, Math.ceil(box.y + box.height + padY));
+  const cw = Math.max(1, ex - sx);
+  const ch = Math.max(1, ey - sy);
+  phoneCanvas.width = 96;
+  phoneCanvas.height = 96;
+  const ctx = phoneCanvas.getContext("2d");
+  ctx.drawImage(source, sx, sy, cw, ch, 0, 0, 96, 96);
+  return phoneCanvas.toDataURL("image/jpeg", 0.8);
+}
+
+async function detectAndRecognizeBrowserFaces(source, vw, vh) {
+  if (!faceModelsReady || typeof faceapi === "undefined") return [];
+  const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.4 });
+  const dets = await faceapi.detectAllFaces(source, opts).withFaceLandmarks(true).withFaceDescriptors();
+  return dets.map((d) => {
+    const b = d.detection.box;
+    const cx = (b.x + b.width / 2) / Math.max(1, vw);
+    const pos = cx < 0.36 ? "on your left" : cx > 0.64 ? "on your right" : "ahead";
+    let name = "Face (Unknown)";
+    let known = false;
+    let conf = Math.round((d.detection.score || 0.7) * 100);
+    if (faceMatcher) {
+      const match = faceMatcher.findBestMatch(d.descriptor);
+      if (match && match.label !== "unknown") {
+        name = match.label;
+        known = true;
+        conf = Math.max(50, Math.round((1 - Math.min(1, match.distance)) * 100));
+      }
+    }
+    return {
+      name,
+      known,
+      conf,
+      position: pos,
+      bbox: [b.x, b.y, b.width, b.height],
+    };
+  });
+}
+
+function drawPhoneDetections(preds, faces, vw, vh) {
+  if (phoneOverlay.width !== vw) phoneOverlay.width = vw;
+  if (phoneOverlay.height !== vh) phoneOverlay.height = vh;
   const ctx = phoneOverlay.getContext("2d");
   ctx.clearRect(0, 0, vw, vh);
   if (!boxesCheck.checked) return;
@@ -212,11 +376,11 @@ function drawPhoneDetections(preds, vw, vh) {
     const [x, y, w, h] = p.bbox;
     const color = palette[idx % palette.length];
     ctx.strokeStyle = color;
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 2.5;
     ctx.strokeRect(x, y, w, h);
 
     const label = `${p.class} ${Math.round(p.score * 100)}%`;
-    ctx.font = "bold 14px system-ui, sans-serif";
+    ctx.font = "bold 13px system-ui, sans-serif";
     const tw = ctx.measureText(label).width + 10;
     const ly = Math.max(20, y);
     ctx.fillStyle = color;
@@ -224,9 +388,27 @@ function drawPhoneDetections(preds, vw, vh) {
     ctx.fillStyle = "#0f0f0f";
     ctx.fillText(label, x + 5, ly - 5);
   });
+
+  // Always draw face boxes clearly on top of object boxes
+  (faces || []).forEach((f) => {
+    const [x, y, w, h] = f.bbox;
+    const color = f.known ? "#22d3ee" : "#f59e0b";
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3.5;
+    ctx.strokeRect(x, y, w, h);
+
+    const label = f.known ? `${f.name} (${f.conf}%)` : "Face (Unknown)";
+    ctx.font = "bold 14px system-ui, sans-serif";
+    const tw = ctx.measureText(label).width + 12;
+    const ly = Math.max(22, y);
+    ctx.fillStyle = color;
+    ctx.fillRect(x, ly - 22, tw, 22);
+    ctx.fillStyle = "#06121f";
+    ctx.fillText(label, x + 6, ly - 6);
+  });
 }
 
-function analyzePredictionsLocally(preds, vw, vh) {
+function analyzePredictionsLocally(preds, faces, vw, vh) {
   let leftBlocked = false;
   let rightBlocked = false;
   let centerBlocked = false;
@@ -244,6 +426,10 @@ function analyzePredictionsLocally(preds, vw, vh) {
       else centerBlocked = true;
     }
     return { label: p.class };
+  });
+
+  (faces || []).forEach((f) => {
+    objects.push({ label: f.known ? `${f.name} (${f.position})` : "Face" });
   });
 
   let action = "—";
@@ -265,37 +451,55 @@ function analyzePredictionsLocally(preds, vw, vh) {
     action = "Go left";
   }
 
+  const knownFace = (faces || []).find((f) => f.known);
   const uniqueLabels = [...new Set(objects.map((o) => o.label))].slice(0, 3);
-  const freshPerson = lastRecognizedPerson && (performance.now() - lastRecognizedPerson.at < 4000)
+  const freshPerson = !knownFace && lastRecognizedPerson && (performance.now() - lastRecognizedPerson.at < 4000)
     ? lastRecognizedPerson
     : null;
+
   let seeing = uniqueLabels.length ? uniqueLabels.join(", ") : "Path looks clear";
-  if (freshPerson && hasPerson) {
+  if (knownFace) {
+    seeing = `${knownFace.name} ${knownFace.position}`;
+  } else if (freshPerson && hasPerson) {
     seeing = `${freshPerson.name} ${freshPerson.position}`;
   }
-  const spoken = hasObstacle ? `${seeing}, ${action}` : seeing;
 
-  // Update UI immediately without waiting for cloud
-  seeingText.textContent = seeing;
-  doText.textContent = action;
-  doBox.classList.toggle("obstacle", hasObstacle);
-  if (hasObstacle && action !== "—") {
-    directionBanner.textContent = action.toUpperCase();
-    directionBanner.classList.remove("hidden");
-  } else {
-    directionBanner.classList.add("hidden");
+  let spoken = hasObstacle ? `${seeing}, ${action}` : seeing;
+  let speakUrgent = urgent;
+
+  if (knownFace) {
+    const prevAt = lastAnnouncedPeople[knownFace.name] || 0;
+    if (performance.now() - prevAt >= 12000) {
+      lastAnnouncedPeople[knownFace.name] = performance.now();
+      spoken = `${knownFace.name} is ${knownFace.position}`;
+      speakUrgent = true;
+    }
   }
 
-  objectsList.innerHTML = "";
-  objects.forEach((obj) => {
-    const chip = document.createElement("span");
-    chip.className = "chip";
-    chip.textContent = obj.label;
-    objectsList.appendChild(chip);
-  });
+  if (performance.now() >= cloudOverlayUntil) {
+    seeingText.textContent = seeing;
+    doText.textContent = action;
+    doBox.classList.toggle("obstacle", hasObstacle);
+    if (hasObstacle && action !== "—") {
+      directionBanner.textContent = action.toUpperCase();
+      directionBanner.classList.remove("hidden");
+    } else {
+      directionBanner.classList.add("hidden");
+    }
 
-  if (!currentState.muted && (!currentState.song_mode || hasObstacle)) {
-    speakInBrowser(spoken, urgent);
+    objectsList.innerHTML = "";
+    objects.forEach((obj) => {
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.textContent = obj.label;
+      objectsList.appendChild(chip);
+    });
+  }
+
+  if (!currentState.muted && (!currentState.song_mode || hasObstacle || speakUrgent)) {
+    if (performance.now() >= cloudOverlayUntil || speakUrgent || hasObstacle) {
+      speakInBrowser(spoken, speakUrgent);
+    }
   }
 
   return { hasPerson };
@@ -327,13 +531,23 @@ async function phoneTick() {
     try {
       const vw = phoneVideo.videoWidth || 640;
       const vh = phoneVideo.videoHeight || 480;
-      const preds = await cocoModel.detect(phoneVideo, 10, 0.4);
-      drawPhoneDetections(preds, vw, vh);
-      const { hasPerson } = analyzePredictionsLocally(preds, vw, vh);
+      const preds = await cocoModel.detect(phoneVideo, 10, 0.35);
+      const hasPersonPred = preds.some((p) => p.class === "person");
 
       const now = performance.now();
-      const hasSavedPeople = (currentState.people || []).length > 0;
-      if (forceCloudNext || (hasPerson && hasSavedPeople && now - lastCloudCheck >= 1500)) {
+      const faceInterval = hasPersonPred ? 250 : 450;
+      if (faceModelsReady && now - lastFaceCheckAt >= faceInterval) {
+        lastFaceCheckAt = now;
+        lastBrowserFaces = await detectAndRecognizeBrowserFaces(phoneVideo, vw, vh);
+        lastBrowserFacesAt = now;
+      } else if (now - lastBrowserFacesAt > 900) {
+        lastBrowserFaces = [];
+      }
+
+      drawPhoneDetections(preds, lastBrowserFaces, vw, vh);
+      analyzePredictionsLocally(preds, lastBrowserFaces, vw, vh);
+
+      if (forceCloudNext) {
         forceCloudNext = false;
         lastCloudCheck = now;
         sendPhoneFrameOnce();
@@ -354,6 +568,7 @@ async function startPhoneCam() {
     await postJson("/api/mode", { browser_tts: true });
   }
   ensureCocoModel();
+  ensureFaceModels();
   try {
     phoneStream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 480 } },
@@ -392,11 +607,13 @@ toggleScanBtn.addEventListener("click", async () => {
 });
 
 document.getElementById("scanNowBtn").addEventListener("click", async () => {
+  cloudOverlayUntil = performance.now() + 4500;
   renderState(await postJson("/api/scan", { now: true, mode: "guide" }));
   if (phoneStream) { forceCloudNext = true; await sendPhoneFrameOnce(); }
 });
 
 document.getElementById("readTextBtn").addEventListener("click", async () => {
+  cloudOverlayUntil = performance.now() + 6000;
   renderState(await postJson("/api/scan", { now: true, mode: "ocr" }));
   if (phoneStream) { forceCloudNext = true; await sendPhoneFrameOnce(); }
 });
@@ -405,6 +622,7 @@ document.getElementById("findForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const q = document.getElementById("findInput").value.trim();
   if (!q) return;
+  cloudOverlayUntil = performance.now() + 6000;
   renderState(await postJson("/api/scan", { now: true, mode: "find", query: q }));
   if (phoneStream) { forceCloudNext = true; await sendPhoneFrameOnce(); }
 });
@@ -473,25 +691,81 @@ document.getElementById("settingsForm").addEventListener("submit", async (e) => 
   setTimeout(() => { saveMsg.textContent = ""; }, 2000);
 });
 
+async function enrollFromSource(name, source, imageBase64) {
+  const ready = await ensureFaceModels();
+  let browserSaved = false;
+
+  if (ready && source) {
+    const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.35 });
+    const det = await faceapi.detectSingleFace(source, opts).withFaceLandmarks(true).withFaceDescriptor();
+    if (!det) {
+      personMsg.textContent = "No clear face detected. Look at the camera in good light.";
+      return;
+    }
+    const thumb = makeFaceThumbnailFromSource(source, det.detection.box);
+    const db = loadLocalFaces();
+    const existing = db[name] || { descriptors: [], thumbnail: "" };
+    existing.descriptors.push(Array.from(det.descriptor));
+    if (existing.descriptors.length > 6) {
+      existing.descriptors = existing.descriptors.slice(-6);
+    }
+    if (thumb) existing.thumbnail = thumb;
+    db[name] = existing;
+    saveLocalFaces(db);
+    browserSaved = true;
+  }
+
+  let serverPeople = currentState.people || [];
+  try {
+    const res = await postJson("/api/people/enroll", { name, image_base64: imageBase64 });
+    serverPeople = res.people || serverPeople;
+    if (!browserSaved && !res.ok) {
+      personMsg.textContent = res.message || "Could not enroll face.";
+      return;
+    }
+    // If enrolled from server webcam, try extracting browser descriptor from server thumbnail too
+    if (!browserSaved && res.ok) {
+      const hit = serverPeople.find((p) => p.name === name && p.thumbnail);
+      if (hit && ready) {
+        const img = new Image();
+        img.src = hit.thumbnail;
+        await new Promise((resolve) => { img.onload = resolve; img.onerror = resolve; });
+        const det = await faceapi.detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.3 }))
+          .withFaceLandmarks(true).withFaceDescriptor();
+        if (det) {
+          const db = loadLocalFaces();
+          const existing = db[name] || { descriptors: [], thumbnail: hit.thumbnail };
+          existing.descriptors.push(Array.from(det.descriptor));
+          existing.thumbnail = hit.thumbnail;
+          db[name] = existing;
+          saveLocalFaces(db);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Server enroll skipped:", err);
+  }
+
+  personNameInput.value = "";
+  personMsg.textContent = `Saved ${name}!`;
+  renderPeopleList(serverPeople);
+}
+
 capturePersonBtn.addEventListener("click", async () => {
   const name = personNameInput.value.trim();
   if (!name) {
     personMsg.textContent = "Enter a name first.";
     return;
   }
-  personMsg.textContent = "Capturing...";
-  let imageBase64 = "";
+  personMsg.textContent = "Detecting face...";
   if (phoneStream && phoneVideo.readyState >= 2) {
-    phoneCanvas.width = 640;
-    phoneCanvas.height = 480;
-    phoneCanvas.getContext("2d").drawImage(phoneVideo, 0, 0, 640, 480);
-    imageBase64 = phoneCanvas.toDataURL("image/jpeg", 0.9);
-  }
-  const res = await postJson("/api/people/enroll", { name, image_base64: imageBase64 });
-  personMsg.textContent = res.message || (res.ok ? "Saved!" : "Failed");
-  if (res.ok) {
-    personNameInput.value = "";
-    renderPeopleList(res.people || []);
+    phoneCanvas.width = phoneVideo.videoWidth || 640;
+    phoneCanvas.height = phoneVideo.videoHeight || 480;
+    phoneCanvas.getContext("2d").drawImage(phoneVideo, 0, 0, phoneCanvas.width, phoneCanvas.height);
+    const imageBase64 = phoneCanvas.toDataURL("image/jpeg", 0.9);
+    await enrollFromSource(name, phoneVideo, imageBase64);
+  } else {
+    await enrollFromSource(name, null, "");
   }
 });
 
@@ -504,18 +778,24 @@ uploadPersonInput.addEventListener("change", async () => {
     personMsg.textContent = "Enter a name before uploading a photo.";
     return;
   }
-  personMsg.textContent = "Saving photo...";
+  personMsg.textContent = "Detecting face in photo...";
   const reader = new FileReader();
   reader.onload = async () => {
-    const res = await postJson("/api/people/enroll", { name, image_base64: reader.result });
-    personMsg.textContent = res.message || (res.ok ? "Saved!" : "Failed");
-    if (res.ok) {
-      personNameInput.value = "";
-      renderPeopleList(res.people || []);
-    }
+    const img = new Image();
+    img.onload = async () => {
+      await enrollFromSource(name, img, reader.result);
+    };
+    img.onerror = () => {
+      personMsg.textContent = "Could not load selected image.";
+    };
+    img.src = reader.result;
   };
   reader.readAsDataURL(file);
 });
+
+// Preload face recognition models in background and render saved people immediately
+renderPeopleList([]);
+ensureFaceModels();
 
 // Connect to Server-Sent Events stream
 const evtSource = new EventSource("/api/events");
