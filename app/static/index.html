@@ -96,6 +96,29 @@
         </div>
       </section>
 
+      <!-- Familiar People -->
+      <section class="card">
+        <div class="card-head">
+          <h2>Familiar People</h2>
+          <span id="peopleCount" class="pill pill-muted">0 Saved</span>
+        </div>
+        <p class="helper">
+          Save faces of family or friends near you so evo11 announces them by name.
+        </p>
+        <div class="stack-form">
+          <input id="personNameInput" type="text" placeholder="Person's name (e.g., Mom, Rahul)..." />
+          <div class="btn-row">
+            <button id="capturePersonBtn" class="btn btn-primary" type="button">Capture Face</button>
+            <label class="btn upload-btn">
+              Upload Photo
+              <input id="uploadPersonInput" type="file" accept="image/*" class="hidden" />
+            </label>
+          </div>
+          <span id="personMsg" class="helper"></span>
+        </div>
+        <div id="peopleList" class="people-list"></div>
+      </section>
+
       <!-- Song Mode & Spotify -->
       <section class="card">
         <div class="card-head">

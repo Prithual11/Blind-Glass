@@ -26,9 +26,16 @@ const espIpInput = document.getElementById("espIpInput");
 const modelSelect = document.getElementById("modelSelect");
 const apiKeyInput = document.getElementById("apiKeyInput");
 const saveMsg = document.getElementById("saveMsg");
+const personNameInput = document.getElementById("personNameInput");
+const capturePersonBtn = document.getElementById("capturePersonBtn");
+const uploadPersonInput = document.getElementById("uploadPersonInput");
+const personMsg = document.getElementById("personMsg");
+const peopleList = document.getElementById("peopleList");
+const peopleCount = document.getElementById("peopleCount");
 
 let phoneStream = null;
 let phoneTimer = null;
+let phoneSending = false;
 let lastBrowserSpoken = "";
 let currentState = {};
 
@@ -119,6 +126,31 @@ function renderState(s) {
   if (s.speak_now && s.browser_tts && !s.muted && s.spoken_text) {
     speakInBrowser(s.spoken_text);
   }
+
+  renderPeopleList(s.people || []);
+}
+
+function renderPeopleList(people) {
+  peopleCount.textContent = `${people.length} Saved`;
+  peopleList.innerHTML = "";
+  people.forEach((p) => {
+    const tag = document.createElement("span");
+    tag.className = "person-tag";
+    const label = document.createElement("span");
+    label.textContent = `${p.name} (${p.samples})`;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "person-del";
+    del.title = `Remove ${p.name}`;
+    del.textContent = "×";
+    del.addEventListener("click", async () => {
+      const res = await postJson("/api/people/delete", { name: p.name });
+      renderPeopleList(res.people || []);
+    });
+    tag.appendChild(label);
+    tag.appendChild(del);
+    peopleList.appendChild(tag);
+  });
 }
 
 async function stopPhoneCam() {
@@ -135,24 +167,32 @@ async function stopPhoneCam() {
 }
 
 async function sendPhoneFrameOnce() {
-  if (!phoneStream || currentState.analyzing || phoneVideo.readyState < 2) return;
-  phoneCanvas.width = 320;
-  phoneCanvas.height = 240;
+  if (!phoneStream || phoneSending || currentState.analyzing || phoneVideo.readyState < 2) return;
+  phoneSending = true;
+  phoneCanvas.width = 640;
+  phoneCanvas.height = 480;
   const ctx = phoneCanvas.getContext("2d");
-  ctx.drawImage(phoneVideo, 0, 0, 320, 240);
+  ctx.drawImage(phoneVideo, 0, 0, 640, 480);
   phoneCanvas.toBlob(async (blob) => {
-    if (!blob) return;
-    const res = await fetch("/api/analyze_frame", { method: "POST", body: blob });
-    if (res.ok) renderState(await res.json());
-  }, "image/jpeg", 0.65);
+    try {
+      if (!blob) return;
+      const res = await fetch("/api/analyze_frame", { method: "POST", body: blob });
+      if (res.ok) renderState(await res.json());
+    } finally {
+      phoneSending = false;
+    }
+  }, "image/jpeg", 0.72);
 }
 
 async function startPhoneCam() {
   await stopPhoneCam();
   await postJson("/api/camera", { source: "off" });
+  if (!currentState.browser_tts) {
+    await postJson("/api/mode", { browser_tts: true });
+  }
   try {
     phoneStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "environment" },
+      video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 480 } },
       audio: false,
     });
     phoneVideo.srcObject = phoneStream;
@@ -162,7 +202,7 @@ async function startPhoneCam() {
     phoneTimer = setInterval(async () => {
       if (!currentState.scanning) return;
       await sendPhoneFrameOnce();
-    }, 900);
+    }, 550);
   } catch (err) {
     errorText.textContent = `Phone camera error: ${err.message}`;
     errorText.classList.remove("hidden");
@@ -269,6 +309,50 @@ document.getElementById("settingsForm").addEventListener("submit", async (e) => 
   apiKeyInput.value = "";
   saveMsg.textContent = "Saved!";
   setTimeout(() => { saveMsg.textContent = ""; }, 2000);
+});
+
+capturePersonBtn.addEventListener("click", async () => {
+  const name = personNameInput.value.trim();
+  if (!name) {
+    personMsg.textContent = "Enter a name first.";
+    return;
+  }
+  personMsg.textContent = "Capturing...";
+  let imageBase64 = "";
+  if (phoneStream && phoneVideo.readyState >= 2) {
+    phoneCanvas.width = 640;
+    phoneCanvas.height = 480;
+    phoneCanvas.getContext("2d").drawImage(phoneVideo, 0, 0, 640, 480);
+    imageBase64 = phoneCanvas.toDataURL("image/jpeg", 0.9);
+  }
+  const res = await postJson("/api/people/enroll", { name, image_base64: imageBase64 });
+  personMsg.textContent = res.message || (res.ok ? "Saved!" : "Failed");
+  if (res.ok) {
+    personNameInput.value = "";
+    renderPeopleList(res.people || []);
+  }
+});
+
+uploadPersonInput.addEventListener("change", async () => {
+  const file = uploadPersonInput.files && uploadPersonInput.files[0];
+  uploadPersonInput.value = "";
+  if (!file) return;
+  const name = personNameInput.value.trim();
+  if (!name) {
+    personMsg.textContent = "Enter a name before uploading a photo.";
+    return;
+  }
+  personMsg.textContent = "Saving photo...";
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const res = await postJson("/api/people/enroll", { name, image_base64: reader.result });
+    personMsg.textContent = res.message || (res.ok ? "Saved!" : "Failed");
+    if (res.ok) {
+      personNameInput.value = "";
+      renderPeopleList(res.people || []);
+    }
+  };
+  reader.readAsDataURL(file);
 });
 
 // Connect to Server-Sent Events stream

@@ -14,3 +14,6 @@ __pycache__/
 
 # Optional local songs folder
 python/songs/
+
+# Enrolled familiar people embeddings
+app/known_people/

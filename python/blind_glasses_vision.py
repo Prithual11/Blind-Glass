@@ -415,6 +415,51 @@ class VoiceSpeaker:
         self._started_at = 0.0
         self._last_text = ""
         self._last_time = 0.0
+        self._tts_busy = False
+        self._tts_lock = threading.Lock()
+        self._tts_event = threading.Event()
+        self._pending_text: str | None = None
+        self._tts_disabled = bool(os.getenv("RENDER"))
+        self._worker_started = False
+
+    def _ensure_worker(self) -> None:
+        if self._worker_started or platform.system() == "Darwin" or self._tts_disabled:
+            return
+        self._worker_started = True
+        threading.Thread(target=self._tts_worker, daemon=True).start()
+
+    def _tts_worker(self) -> None:
+        engine = None
+        try:
+            import pyttsx3
+
+            engine = pyttsx3.init()
+        except Exception as exc:
+            print(f"[TTS DISABLED] {exc}")
+            self._tts_disabled = True
+            return
+
+        while True:
+            self._tts_event.wait()
+            with self._tts_lock:
+                text = self._pending_text
+                self._pending_text = None
+                self._tts_event.clear()
+            if not text or self.muted:
+                continue
+            self._tts_busy = True
+            try:
+                engine.setProperty("rate", self.rate)
+                engine.say(text)
+                engine.runAndWait()
+            except Exception as exc:
+                print(f"[TTS WARNING] {exc}")
+            finally:
+                self._tts_busy = False
+                if self.music_player:
+                    self.music_player.resume_after_speech()
+                if self.spotify:
+                    self.spotify.unduck()
 
     def toggle_mute(self) -> bool:
         self.muted = not self.muted
@@ -426,13 +471,15 @@ class VoiceSpeaker:
         if self._proc is not None and self._proc.poll() is None:
             self._proc.terminate()
             self._proc = None
+        with self._tts_lock:
+            self._pending_text = None
         if self.music_player:
             self.music_player.resume_after_speech()
         if self.spotify:
             self.spotify.unduck()
 
     def is_busy(self) -> bool:
-        busy = self._proc is not None and self._proc.poll() is None
+        busy = (self._proc is not None and self._proc.poll() is None) or self._tts_busy
         if not busy:
             if self.music_player and self.music_player.ducked:
                 self.music_player.resume_after_speech()
@@ -445,7 +492,7 @@ class VoiceSpeaker:
             return
 
         now = time.monotonic()
-        cooldown = 2.5 if is_obstacle else 5.0
+        cooldown = 2.0 if is_obstacle else 4.5
         if text.lower() == self._last_text.lower() and not urgent and (now - self._last_time) < cooldown:
             return
 
@@ -468,20 +515,16 @@ class VoiceSpeaker:
         if platform.system() == "Darwin":
             self._proc = subprocess.Popen(["say", "-r", str(self.rate), text])
         else:
-            try:
-                import pyttsx3
-
-                engine = pyttsx3.init()
-                engine.setProperty("rate", self.rate)
-                engine.say(text)
-                engine.runAndWait()
-            except Exception as exc:
-                print(f"[TTS WARNING] {exc}")
-            finally:
+            self._ensure_worker()
+            if self._tts_disabled:
                 if self.music_player:
                     self.music_player.resume_after_speech()
                 if self.spotify:
                     self.spotify.unduck()
+                return
+            with self._tts_lock:
+                self._pending_text = text
+                self._tts_event.set()
 
 
 async def send_vibration(

@@ -10,6 +10,7 @@ Serves the evo11 mobile/desktop PWA and coordinates:
 """
 
 import argparse
+import base64
 import json
 import os
 import queue
@@ -31,6 +32,7 @@ from google.genai import types
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PYTHON_DIR = ROOT_DIR / "python"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+PEOPLE_DIR = Path(__file__).resolve().parent / "known_people"
 ENV_PATH = PYTHON_DIR / ".env"
 
 if str(PYTHON_DIR) not in sys.path:
@@ -38,6 +40,7 @@ if str(PYTHON_DIR) not in sys.path:
 
 from blind_glasses_vision import (  # noqa: E402
     FALLBACK_MODELS,
+    DetectedObject,
     MusicPlayer,
     SceneReport,
     SpotifyController,
@@ -45,6 +48,7 @@ from blind_glasses_vision import (  # noqa: E402
     draw_boxes,
     stream_vision_model,
 )
+from people_recognizer import PeopleRecognizer  # noqa: E402
 
 load_dotenv(ENV_PATH)
 
@@ -91,19 +95,21 @@ class Evo11Engine:
 
         self.api_key = os.getenv("GEMINI_API_KEY", "")
         self.esp32_ip = os.getenv("ESP32_IP", "192.168.4.1")
-        self.model_name = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+        self.model_name = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")
         self.source_mode = initial_source  # "webcam" | "esp32" | "off"
         self.scanning = True
         self.song_mode = False
         self.with_boxes = True
         self.interval_sec = float(os.getenv("FRAME_INTERVAL_SEC", "0.25"))
+        self.gemini_interval_sec = float(os.getenv("GEMINI_INTERVAL_SEC", "4.5"))
         self.speech_rate = 240
-        self.browser_tts = False
+        self.browser_tts = bool(os.getenv("RENDER"))
         self.esp32_connected = False
 
         self.latest_frame: np.ndarray | None = None
         self.latest_jpeg: bytes | None = None
         self.latest_report: SceneReport | None = None
+        self.recognized_people: list[dict] = []
         self.motor_status = "OFF"
         self.last_error = ""
         self.analyzing = False
@@ -111,8 +117,14 @@ class Evo11Engine:
         self.pending_task_mode = "guide"
         self.pending_query = ""
         self._last_scan = 0.0
+        self._last_gemini_scan = 0.0
+        self._last_gemini_thumb: np.ndarray | None = None
         self._last_esp_ping = 0.0
+        self._yolo_model = None
+        self._yolo_lock = threading.Lock()
+        self._yolo_ready = False
 
+        self.people_recognizer = PeopleRecognizer(PEOPLE_DIR)
         self.music_player = MusicPlayer(None)
         self.spotify = SpotifyController()
         self.speaker = VoiceSpeaker(
@@ -125,10 +137,151 @@ class Evo11Engine:
         self._cap: cv2.VideoCapture | None = None
         self._cap_source: str | int | None = None
 
+        self._yolo_thread = threading.Thread(target=self._load_yolo_bg, daemon=True)
         self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._vision_thread = threading.Thread(target=self._vision_loop, daemon=True)
+        self._yolo_thread.start()
         self._capture_thread.start()
         self._vision_thread.start()
+
+    def _load_yolo_bg(self) -> None:
+        if os.getenv("DISABLE_YOLO", "").lower() in ("1", "true", "yes"):
+            return
+        weights = ROOT_DIR / "yolo11n.pt"
+        if not weights.is_file():
+            return
+        try:
+            from ultralytics import YOLO
+
+            model = YOLO(str(weights))
+            with self._yolo_lock:
+                self._yolo_model = model
+                self._yolo_ready = True
+            print(f"[evo11] Fast YOLO11n loaded from {weights.name}")
+        except Exception as exc:
+            print(f"[evo11] YOLO disabled: {exc}")
+
+    def _scene_changed(self, frame: np.ndarray, threshold: float = 6.5) -> bool:
+        gray = cv2.cvtColor(cv2.resize(frame, (64, 48)), cv2.COLOR_BGR2GRAY)
+        if self._last_gemini_thumb is None:
+            self._last_gemini_thumb = gray
+            return True
+        diff = float(np.mean(np.abs(gray.astype(np.float32) - self._last_gemini_thumb.astype(np.float32))))
+        if diff >= threshold:
+            self._last_gemini_thumb = gray
+            return True
+        return False
+
+    def _run_fast_detect(self, frame: np.ndarray) -> tuple[SceneReport | None, list[dict]]:
+        """Run fast local YOLO11n + familiar people recognition in <100ms."""
+        objects: list[DetectedObject] = []
+        person_boxes: list[list[int]] = []
+        fh, fw = frame.shape[:2]
+
+        if self._yolo_ready and self._yolo_model is not None:
+            with self._yolo_lock:
+                results = self._yolo_model.predict(frame, imgsz=480, conf=0.35, iou=0.45, verbose=False)
+            if results:
+                r0 = results[0]
+                names = r0.names
+                for box in r0.boxes:
+                    cls_id = int(box.cls[0])
+                    label = str(names.get(cls_id, "object"))
+                    x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
+                    box_2d = [
+                        int(max(0, min(1000, y1 * 1000 / max(1, fh)))),
+                        int(max(0, min(1000, x1 * 1000 / max(1, fw)))),
+                        int(max(0, min(1000, y2 * 1000 / max(1, fh)))),
+                        int(max(0, min(1000, x2 * 1000 / max(1, fw)))),
+                    ]
+                    objects.append(DetectedObject(label=label, box_2d=box_2d))
+                    if label == "person":
+                        person_boxes.append(box_2d)
+
+        people = self.people_recognizer.recognize_in_frame(
+            frame,
+            person_boxes_norm=person_boxes if person_boxes else None,
+        )
+
+        # Overlay recognized person names onto object boxes for display
+        for p in people:
+            tag = f"{p['name']} ({p['position']})" if p["known"] else "Unknown person"
+            objects.append(DetectedObject(label=tag, box_2d=p["box_2d"]))
+
+        if not self._yolo_ready and not people:
+            return None, []
+
+        # Compute fast obstacle guidance from bounding boxes
+        action = "—"
+        vibration = "none"
+        has_obstacle = False
+        urgent = False
+        left_blocked = False
+        right_blocked = False
+        center_blocked = False
+
+        for obj in objects:
+            if len(obj.box_2d) != 4:
+                continue
+            ymin, xmin, ymax, xmax = obj.box_2d
+            area = ((xmax - xmin) * (ymax - ymin)) / 1_000_000.0
+            cx = (xmin + xmax) / 2000.0
+            if area >= 0.14 or ymax >= 780:
+                if cx < 0.36:
+                    left_blocked = True
+                elif cx > 0.64:
+                    right_blocked = True
+                else:
+                    center_blocked = True
+
+        if center_blocked or (left_blocked and right_blocked):
+            has_obstacle = True
+            if not left_blocked:
+                action, vibration = "Go left", "left"
+            elif not right_blocked:
+                action, vibration = "Go right", "right"
+            else:
+                action, vibration, urgent = "Stop", "both", True
+        elif left_blocked:
+            has_obstacle = True
+            action, vibration = "Go right", "right"
+        elif right_blocked:
+            has_obstacle = True
+            action, vibration = "Go left", "left"
+
+        known_hits = [p for p in people if p["known"]]
+        if known_hits:
+            first = known_hits[0]
+            seeing = f"{first['name']} {first['position']}"
+        elif objects:
+            top_labels = []
+            for o in objects[:3]:
+                if o.label not in top_labels:
+                    top_labels.append(o.label)
+            seeing = ", ".join(top_labels)
+        else:
+            seeing = "Path looks clear"
+
+        spoken = ""
+        for p in known_hits:
+            if self.people_recognizer.should_announce(p["name"], cooldown_sec=15.0):
+                spoken = f"{p['name']} is {p['position']}"
+                break
+        if not spoken:
+            spoken = f"{seeing}, {action}" if has_obstacle else seeing
+
+        return (
+            SceneReport(
+                objects=objects,
+                seeing=seeing,
+                action=action,
+                has_obstacle=has_obstacle,
+                vibration=vibration,
+                urgent=urgent,
+                spoken_text=spoken,
+            ),
+            people,
+        )
 
     def _make_client(self, key: str) -> genai.Client | None:
         if not key or key == "your_api_key_here":
@@ -200,6 +353,9 @@ class Evo11Engine:
             "vibration": rep.vibration if rep else "none",
             "spoken_text": rep.spoken_text if rep else "",
             "objects": [o.model_dump() for o in rep.objects] if rep else [],
+            "people": self.people_recognizer.list_people(),
+            "recognized_people": self.recognized_people,
+            "yolo_ready": self._yolo_ready,
         }
 
     def set_camera_source(self, mode: str) -> None:
@@ -250,7 +406,13 @@ class Evo11Engine:
                 is_obstacle=report.has_obstacle,
             )
 
-    def _analyze_jpeg(self, jpeg_bytes: bytes, task_mode: str = "guide", query: str = "") -> SceneReport:
+    def _analyze_jpeg(
+        self,
+        jpeg_bytes: bytes,
+        task_mode: str = "guide",
+        query: str = "",
+        force_speak: bool = False,
+    ) -> SceneReport:
         if self.client is None:
             raise RuntimeError("Missing GEMINI_API_KEY. Set it in evo11 Settings.")
 
@@ -258,13 +420,21 @@ class Evo11Engine:
         ordered = [self.model_name] + [m for m in FALLBACK_MODELS if m != self.model_name]
         last_exc: Exception | None = None
 
+        def _on_early(early_rep: SceneReport) -> None:
+            self.latest_report = early_rep
+            self.trigger_vibration(early_rep.vibration, 400 if early_rep.urgent else 250)
+            self._maybe_speak(early_rep, force_speak=force_speak)
+            self._broadcast(
+                {"speak_now": force_speak or (not self.song_mode) or early_rep.has_obstacle}
+            )
+
         for candidate in ordered:
             try:
                 report = stream_vision_model(
                     self.client,
                     candidate,
                     jpeg_bytes,
-                    on_early_text=None,
+                    on_early_text=_on_early,
                     with_boxes=self.with_boxes,
                     custom_prompt=custom_prompt,
                 )
@@ -275,22 +445,76 @@ class Evo11Engine:
                 last_exc = exc
         raise last_exc if last_exc else RuntimeError("All vision models failed")
 
+    def _merge_people_into_report(self, rep: SceneReport, people: list[dict]) -> SceneReport:
+        if not people:
+            return rep
+        known_hits = [p for p in people if p["known"]]
+        for p in people:
+            tag = f"{p['name']} ({p['position']})" if p["known"] else "Unknown person"
+            rep.objects.append(DetectedObject(label=tag, box_2d=p["box_2d"]))
+        if known_hits:
+            first = known_hits[0]
+            if self.people_recognizer.should_announce(first["name"], cooldown_sec=15.0):
+                rep.seeing = f"{first['name']} {first['position']}. {rep.seeing}"
+                rep.spoken_text = f"{first['name']} is {first['position']}"
+        return rep
+
     def analyze_external_jpeg(self, jpeg_bytes: bytes, task_mode: str = "guide", query: str = "") -> dict:
         with self.lock:
+            is_forced = self.force_scan
             if task_mode == "guide" and self.pending_task_mode != "guide":
                 task_mode = self.pending_task_mode
                 query = self.pending_query
                 self.pending_task_mode = "guide"
                 self.pending_query = ""
                 self.force_scan = False
+            elif is_forced:
+                self.force_scan = False
+
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        now = time.monotonic()
+
+        fast_rep: SceneReport | None = None
+        people: list[dict] = []
+        if frame is not None:
+            fast_rep, people = self._run_fast_detect(frame)
+            self.recognized_people = people
+            if fast_rep is not None:
+                self.latest_report = fast_rep
+                self.last_error = ""
+                self.trigger_vibration(fast_rep.vibration, 400 if fast_rep.urgent else 250)
+
+        need_gemini = (
+            task_mode != "guide"
+            or is_forced
+            or fast_rep is None
+            or (
+                (now - self._last_gemini_scan >= self.gemini_interval_sec)
+                and (frame is None or self._scene_changed(frame))
+            )
+        )
+
+        if not need_gemini and fast_rep is not None:
+            self._maybe_speak(fast_rep, force_speak=False)
+            self._broadcast({"speak_now": (not self.song_mode) or fast_rep.has_obstacle})
+            return self.get_state_dict()
+
+        if self.client is None and fast_rep is not None:
+            self._maybe_speak(fast_rep, force_speak=False)
+            self._broadcast({"speak_now": (not self.song_mode) or fast_rep.has_obstacle})
+            return self.get_state_dict()
+
         self.analyzing = True
         self._broadcast()
         try:
-            rep = self._analyze_jpeg(jpeg_bytes, task_mode, query)
+            force_speak = task_mode != "guide"
+            rep = self._analyze_jpeg(jpeg_bytes, task_mode, query, force_speak=force_speak)
+            self._last_gemini_scan = now
+            rep = self._merge_people_into_report(rep, people)
             self.latest_report = rep
             self.last_error = ""
             self.trigger_vibration(rep.vibration, 400 if rep.urgent else 250)
-            force_speak = task_mode != "guide"
             self._maybe_speak(rep, force_speak=force_speak)
             self._broadcast({"speak_now": (not self.song_mode or rep.has_obstacle or force_speak)})
             return self.get_state_dict()
@@ -385,6 +609,7 @@ class Evo11Engine:
                 frame = None if self.latest_frame is None else self.latest_frame.copy()
                 task_mode = self.pending_task_mode
                 query = self.pending_query
+                is_forced = self.force_scan
                 self.pending_task_mode = "guide"
                 self.pending_query = ""
                 self.force_scan = False
@@ -394,6 +619,28 @@ class Evo11Engine:
                 continue
 
             self._last_scan = now
+            fast_rep, people = self._run_fast_detect(frame)
+            self.recognized_people = people
+            if fast_rep is not None:
+                self.latest_report = fast_rep
+                self.last_error = ""
+                self.trigger_vibration(fast_rep.vibration, 400 if fast_rep.urgent else 250)
+                self._maybe_speak(fast_rep, force_speak=False)
+                self._broadcast({"speak_now": (not self.song_mode) or fast_rep.has_obstacle})
+
+            need_gemini = (
+                task_mode != "guide"
+                or is_forced
+                or fast_rep is None
+                or (
+                    (now - self._last_gemini_scan >= self.gemini_interval_sec)
+                    and self._scene_changed(frame)
+                )
+            )
+
+            if not need_gemini or (self.client is None and fast_rep is not None):
+                continue
+
             self.analyzing = True
             self._broadcast()
 
@@ -401,11 +648,13 @@ class Evo11Engine:
                 resized = cv2.resize(frame, (320, 240))
                 ok, jpg = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 55])
                 if ok:
-                    rep = self._analyze_jpeg(jpg.tobytes(), task_mode, query)
+                    force_voice = task_mode != "guide"
+                    rep = self._analyze_jpeg(jpg.tobytes(), task_mode, query, force_speak=force_voice)
+                    self._last_gemini_scan = now
+                    rep = self._merge_people_into_report(rep, people)
                     self.latest_report = rep
                     self.last_error = ""
                     self.trigger_vibration(rep.vibration, 400 if rep.urgent else 250)
-                    force_voice = task_mode != "guide"
                     self._maybe_speak(rep, force_speak=force_voice)
                     self._broadcast(
                         {
@@ -464,6 +713,10 @@ def make_handler(engine: Evo11Engine):
 
             if path == "/api/state":
                 self._send_json(engine.get_state_dict())
+                return
+
+            if path == "/api/people":
+                self._send_json({"people": engine.people_recognizer.list_people()})
                 return
 
             if path == "/api/events":
@@ -621,6 +874,42 @@ def make_handler(engine: Evo11Engine):
             if path == "/api/settings":
                 engine.update_settings(body)
                 self._send_json(engine.get_state_dict())
+                return
+
+            if path == "/api/people/enroll":
+                name = str(body.get("name", "")).strip()
+                img_b64 = str(body.get("image_base64", "")).strip()
+                if img_b64:
+                    if "," in img_b64:
+                        img_b64 = img_b64.split(",", 1)[1]
+                    try:
+                        img_bytes = base64.b64decode(img_b64)
+                    except Exception:
+                        self._send_json({"ok": False, "message": "Invalid base64 image."}, HTTPStatus.BAD_REQUEST)
+                        return
+                else:
+                    with engine.lock:
+                        frame = None if engine.latest_frame is None else engine.latest_frame.copy()
+                    if frame is None:
+                        self._send_json({"ok": False, "message": "No active camera frame to capture."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    ok_enc, enc = cv2.imencode(".jpg", frame)
+                    if not ok_enc:
+                        self._send_json({"ok": False, "message": "Failed to capture frame."}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                        return
+                    img_bytes = enc.tobytes()
+
+                ok, msg = engine.people_recognizer.enroll_person(name, img_bytes)
+                engine._broadcast()
+                status = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json({"ok": ok, "message": msg, "people": engine.people_recognizer.list_people()}, status)
+                return
+
+            if path == "/api/people/delete":
+                name = str(body.get("name", "")).strip()
+                deleted = engine.people_recognizer.delete_person(name)
+                engine._broadcast()
+                self._send_json({"ok": deleted, "people": engine.people_recognizer.list_people()})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
