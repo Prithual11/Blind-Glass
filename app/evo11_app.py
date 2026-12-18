@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.request
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -32,12 +33,15 @@ from google.genai import types
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PYTHON_DIR = ROOT_DIR / "python"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+DATA_DIR = Path(os.getenv("EVO11_DATA_DIR", str(Path(__file__).resolve().parent / "data")))
 PEOPLE_DIR = Path(__file__).resolve().parent / "known_people"
+USERS_DIR = DATA_DIR / "users"
 ENV_PATH = PYTHON_DIR / ".env"
 
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
+from auth_store import AuthStore  # noqa: E402
 from blind_glasses_vision import (  # noqa: E402
     FALLBACK_MODELS,
     DetectedObject,
@@ -88,7 +92,7 @@ def build_task_prompt(task_mode: str, query: str = "") -> str | None:
 class Evo11Engine:
     """Thread-safe controller backing the evo11 web/PWA interface."""
 
-    def __init__(self, initial_source: str = "webcam") -> None:
+    def __init__(self, initial_source: str = "off") -> None:
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.sse_clients: list[queue.Queue[str]] = []
@@ -96,9 +100,11 @@ class Evo11Engine:
         self.api_key = os.getenv("GEMINI_API_KEY", "")
         self.esp32_ip = os.getenv("ESP32_IP", "192.168.4.1")
         self.model_name = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")
-        self.source_mode = initial_source  # "webcam" | "esp32" | "off"
+        self.source_mode = initial_source if initial_source in ("esp32", "off") else "off"
         self.scanning = True
         self.song_mode = False
+        self.music_provider = "local"
+        self.music_label = "Music Hub"
         self.with_boxes = True
         self.interval_sec = float(os.getenv("FRAME_INTERVAL_SEC", "0.25"))
         self.gemini_interval_sec = float(os.getenv("GEMINI_INTERVAL_SEC", "4.5"))
@@ -113,10 +119,12 @@ class Evo11Engine:
         self.motor_status = "OFF"
         self.last_error = ""
         self.analyzing = False
-        self.force_scan = True
+        self.force_scan = False
         self.pending_task_mode = "guide"
         self.pending_query = ""
         self._last_scan = 0.0
+        self._last_face_scan = 0.0
+        self._face_busy = False
         self._last_gemini_scan = 0.0
         self._last_gemini_thumb: np.ndarray | None = None
         self._last_esp_ping = 0.0
@@ -124,6 +132,7 @@ class Evo11Engine:
         self._yolo_lock = threading.Lock()
         self._yolo_ready = False
 
+        self.auth_store = AuthStore(USERS_DIR)
         self.people_recognizer = PeopleRecognizer(PEOPLE_DIR)
         self.music_player = MusicPlayer(None)
         self.spotify = SpotifyController()
@@ -156,10 +165,12 @@ class Evo11Engine:
             from ultralytics import YOLO
 
             model = YOLO(str(weights))
+            # Warmup pass eliminates first-frame latency spike
+            model.predict(np.zeros((320, 320, 3), dtype=np.uint8), imgsz=416, verbose=False)
             with self._yolo_lock:
                 self._yolo_model = model
                 self._yolo_ready = True
-            print(f"[evo11] Fast YOLO11n loaded from {weights.name}")
+            print(f"[evo11] Fast YOLO11n warmed up from {weights.name}")
         except Exception as exc:
             print(f"[evo11] YOLO disabled: {exc}")
 
@@ -182,7 +193,7 @@ class Evo11Engine:
 
         if self._yolo_ready and self._yolo_model is not None:
             with self._yolo_lock:
-                results = self._yolo_model.predict(frame, imgsz=480, conf=0.35, iou=0.45, verbose=False)
+                results = self._yolo_model.predict(frame, imgsz=416, conf=0.38, iou=0.45, verbose=False)
             if results:
                 r0 = results[0]
                 names = r0.names
@@ -200,10 +211,18 @@ class Evo11Engine:
                     if label == "person":
                         person_boxes.append(box_2d)
 
-        people = self.people_recognizer.recognize_in_frame(
-            frame,
-            person_boxes_norm=person_boxes if person_boxes else None,
-        )
+        now = time.monotonic()
+        if (now - self._last_face_scan) >= 0.35 and not self._face_busy:
+            self._last_face_scan = now
+            self._face_busy = True
+            try:
+                self.recognized_people = self.people_recognizer.recognize_in_frame(
+                    frame,
+                    person_boxes_norm=person_boxes if person_boxes else None,
+                )
+            finally:
+                self._face_busy = False
+        people = self.recognized_people if (now - self._last_face_scan) <= 1.2 else []
 
         # Overlay recognized person/face boxes onto object boxes for display
         for p in people:
@@ -324,11 +343,12 @@ class Evo11Engine:
 
     def get_state_dict(self) -> dict:
         rep = self.latest_report
-        song_label = (
-            self.spotify.current_name
-            if (self.spotify.enabled or not self.music_player.has_tracks)
-            else self.music_player.current_name
-        )
+        if self.music_provider != "local" or self.music_label != "Music Hub":
+            song_label = self.music_label
+        elif self.spotify.enabled or not self.music_player.has_tracks:
+            song_label = self.spotify.current_name
+        else:
+            song_label = self.music_player.current_name
         return {
             "app": "evo11",
             "source_mode": self.source_mode,
@@ -336,6 +356,7 @@ class Evo11Engine:
             "analyzing": self.analyzing,
             "song_mode": self.song_mode,
             "song_label": song_label,
+            "music_provider": self.music_provider,
             "spotify_enabled": self.spotify.enabled,
             "muted": self.speaker.muted,
             "browser_tts": self.browser_tts,
@@ -361,7 +382,7 @@ class Evo11Engine:
         }
 
     def set_camera_source(self, mode: str) -> None:
-        if mode not in ("webcam", "esp32", "off"):
+        if mode not in ("esp32", "off"):
             return
         with self.lock:
             self.source_mode = mode
@@ -509,9 +530,13 @@ class Evo11Engine:
             self._broadcast({"speak_now": (not self.song_mode) or fast_rep.has_obstacle})
             return self.get_state_dict()
 
-        if self.client is None and fast_rep is not None:
-            self._maybe_speak(fast_rep, force_speak=False)
-            self._broadcast({"speak_now": (not self.song_mode) or fast_rep.has_obstacle})
+        if self.client is None:
+            if fast_rep is not None:
+                self._maybe_speak(fast_rep, force_speak=False)
+                self._broadcast({"speak_now": (not self.song_mode) or fast_rep.has_obstacle})
+            elif task_mode != "guide" or is_forced:
+                self.last_error = "Set your Gemini API key in Settings for OCR and Find Item."
+                self._broadcast()
             return self.get_state_dict()
 
         self.analyzing = True
@@ -541,7 +566,7 @@ class Evo11Engine:
             self.spotify.tick()
 
             mode = self.source_mode
-            if mode == "off":
+            if mode != "esp32":
                 if self._cap is not None:
                     self._cap.release()
                     self._cap = None
@@ -549,26 +574,21 @@ class Evo11Engine:
                 time.sleep(0.1)
                 continue
 
-            target: str | int = f"http://{self.esp32_ip}:81/stream" if mode == "esp32" else 0
+            target = f"http://{self.esp32_ip}:81/stream"
             if self._cap is None or self._cap_source != target:
                 if self._cap is not None:
                     self._cap.release()
                 self._cap = cv2.VideoCapture(target)
                 self._cap_source = target
                 if not self._cap.isOpened():
-                    self.last_error = (
-                        f"Cannot open ESP32-CAM at {target}"
-                        if mode == "esp32"
-                        else "Cannot open Mac camera (check System Settings -> Privacy & Security -> Camera)"
-                    )
+                    self.last_error = f"Cannot open ESP32-CAM at {target}"
                     self.esp32_connected = False
                     self._broadcast()
                     self._cap.release()
                     self._cap = None
                     time.sleep(1.5)
                     continue
-                if mode == "esp32":
-                    self.esp32_connected = True
+                self.esp32_connected = True
                 self.last_error = ""
                 self._broadcast()
 
@@ -703,14 +723,38 @@ def make_handler(engine: Evo11Engine):
         def log_message(self, format, *args):
             return  # Keep terminal clean
 
-        def _send_json(self, data: dict, status: int = HTTPStatus.OK) -> None:
+        def _send_json(
+            self,
+            data: dict,
+            status: int = HTTPStatus.OK,
+            extra_headers: list[tuple[str, str]] | None = None,
+        ) -> None:
             body = json.dumps(data).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for h_name, h_val in extra_headers or []:
+                self.send_header(h_name, h_val)
             self.end_headers()
             self.wfile.write(body)
+
+        def _get_session_user(self) -> dict | None:
+            auth_hdr = self.headers.get("Authorization", "")
+            if auth_hdr.startswith("Bearer "):
+                u = engine.auth_store.verify_token(auth_hdr[7:].strip())
+                if u:
+                    return u
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                c = SimpleCookie()
+                try:
+                    c.load(cookie_hdr)
+                    if "evo11_session" in c:
+                        return engine.auth_store.verify_token(c["evo11_session"].value)
+                except Exception:
+                    pass
+            return None
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length", "0"))
@@ -722,6 +766,20 @@ def make_handler(engine: Evo11Engine):
 
             if path == "/api/state":
                 self._send_json(engine.get_state_dict())
+                return
+
+            if path == "/api/auth/me":
+                user = self._get_session_user()
+                profile = engine.auth_store.load_profile(user["uid"]) if user else None
+                self._send_json({"user": user, "profile": profile, "backend": engine.auth_store.backend})
+                return
+
+            if path == "/api/profile/sync":
+                user = self._get_session_user()
+                if not user:
+                    self._send_json({"ok": False, "message": "Sign in required."}, HTTPStatus.UNAUTHORIZED)
+                    return
+                self._send_json({"ok": True, "user": user, "profile": engine.auth_store.load_profile(user["uid"])})
                 return
 
             if path == "/api/people":
@@ -747,7 +805,7 @@ def make_handler(engine: Evo11Engine):
                         except queue.Empty:
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
                 finally:
                     engine.unsubscribe_sse(q)
@@ -771,7 +829,7 @@ def make_handler(engine: Evo11Engine):
                             self.wfile.write(header + jpg + b"\r\n")
                             self.wfile.flush()
                         time.sleep(0.05)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
                 return
 
@@ -813,8 +871,61 @@ def make_handler(engine: Evo11Engine):
                 return
 
             if path == "/api/camera":
-                engine.set_camera_source(body.get("source", "webcam"))
+                engine.set_camera_source(body.get("source", "off"))
                 self._send_json(engine.get_state_dict())
+                return
+
+            if path == "/api/auth/register":
+                ok, msg, user = engine.auth_store.register(
+                    str(body.get("username", "")),
+                    str(body.get("password", "")),
+                )
+                if not ok or not user:
+                    self._send_json({"ok": False, "message": msg}, HTTPStatus.BAD_REQUEST)
+                    return
+                token = engine.auth_store.issue_token(user)
+                if isinstance(body.get("profile"), dict):
+                    profile = engine.auth_store.save_profile(user["uid"], body["profile"])
+                else:
+                    profile = engine.auth_store.load_profile(user["uid"])
+                cookie = f"evo11_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+                self._send_json(
+                    {"ok": True, "message": msg, "user": user, "token": token, "profile": profile},
+                    extra_headers=[("Set-Cookie", cookie)],
+                )
+                return
+
+            if path == "/api/auth/login":
+                ok, msg, user = engine.auth_store.authenticate(
+                    str(body.get("username", "")),
+                    str(body.get("password", "")),
+                )
+                if not ok or not user:
+                    self._send_json({"ok": False, "message": msg}, HTTPStatus.UNAUTHORIZED)
+                    return
+                token = engine.auth_store.issue_token(user)
+                profile = engine.auth_store.load_profile(user["uid"])
+                cookie = f"evo11_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+                self._send_json(
+                    {"ok": True, "message": msg, "user": user, "token": token, "profile": profile},
+                    extra_headers=[("Set-Cookie", cookie)],
+                )
+                return
+
+            if path == "/api/auth/logout":
+                self._send_json(
+                    {"ok": True},
+                    extra_headers=[("Set-Cookie", "evo11_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")],
+                )
+                return
+
+            if path == "/api/profile/sync":
+                user = self._get_session_user()
+                if not user:
+                    self._send_json({"ok": False, "message": "Sign in required."}, HTTPStatus.UNAUTHORIZED)
+                    return
+                profile = engine.auth_store.save_profile(user["uid"], body)
+                self._send_json({"ok": True, "user": user, "profile": profile})
                 return
 
             if path == "/api/scan":
@@ -857,11 +968,17 @@ def make_handler(engine: Evo11Engine):
                 self._send_json(engine.get_state_dict())
                 return
 
-            if path == "/api/spotify":
+            if path in ("/api/spotify", "/api/music"):
                 act = body.get("action", "playpause")
                 query = body.get("query")
+                if "provider" in body and str(body["provider"]).strip():
+                    engine.music_provider = str(body["provider"]).strip()
+                if "track_label" in body and str(body["track_label"]).strip():
+                    engine.music_label = str(body["track_label"]).strip()[:40]
                 if act == "start":
                     engine.song_mode = True
+                    if query:
+                        engine.music_label = str(query).strip()[:40]
                     engine.spotify.start(query)
                 elif act == "playpause":
                     engine.song_mode = True
@@ -932,16 +1049,16 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument(
         "--source",
-        choices=["webcam", "esp32", "off"],
-        default="webcam",
-        help="Initial video source (default: webcam)",
+        choices=["esp32", "off"],
+        default="off",
+        help="Initial video source (default: off)",
     )
     args = parser.parse_args()
 
     engine = Evo11Engine(initial_source=args.source)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
     print(f"[evo11] Running at http://127.0.0.1:{args.port}")
-    print("[evo11] Open on your phone using your Mac's Wi-Fi IP on port", args.port)
+    print("[evo11] Open on your phone or laptop on port", args.port)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

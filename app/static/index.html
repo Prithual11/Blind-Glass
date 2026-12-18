@@ -21,6 +21,8 @@
     </div>
 
     <div class="status-pills">
+      <button id="accountBtn" class="btn btn-pill" type="button">Sign In / Sync</button>
+      <button id="voiceCmdBtn" class="btn btn-pill" type="button" aria-label="Toggle voice commands">Voice Cmds: OFF</button>
       <span id="espStatus" class="pill pill-muted">ESP32: Offline</span>
       <span id="scanBadge" class="pill pill-live">Scanning</span>
       <button id="muteBtn" class="btn btn-pill" type="button" aria-label="Toggle voice mute">
@@ -35,10 +37,9 @@
       <div class="card-head">
         <h2>Live Glass Vision</h2>
         <div class="segmented" role="group" aria-label="Camera source">
-          <button class="seg-btn active" data-source="webcam" type="button">Mac Cam</button>
           <button class="seg-btn" data-source="esp32" type="button">ESP32-CAM</button>
           <button class="seg-btn" data-source="phone" type="button">Phone Cam</button>
-          <button class="seg-btn" data-source="off" type="button">Off</button>
+          <button class="seg-btn active" data-source="off" type="button">Off</button>
         </div>
       </div>
 
@@ -124,18 +125,36 @@
         <div id="peopleList" class="people-list hidden"></div>
       </section>
 
-      <!-- Song Mode & Spotify -->
+      <!-- Song Mode & Any Music App -->
       <section class="card">
         <div class="card-head">
-          <h2>Song Mode &amp; Spotify</h2>
+          <h2>Song Mode &amp; Music Hub</h2>
           <button id="songModeBtn" class="btn btn-toggle" type="button">Song Mode: OFF</button>
         </div>
         <p class="helper">
-          In Song Mode, normal objects stay quiet so music plays uninterrupted—only obstacles speak and duck Spotify volume.
+          Connect any music app or play local audio files. In Song Mode, routine objects stay quiet—only obstacles &amp; saved people speak and duck audio.
         </p>
+        <div class="stack-form" style="margin-bottom: 10px;">
+          <label>
+            <span>Music App / Source</span>
+            <select id="musicProviderSelect">
+              <option value="local">In-App Audio / Local Songs (Auto-Duck)</option>
+              <option value="spotify">Spotify</option>
+              <option value="ytmusic">YouTube Music</option>
+              <option value="apple">Apple Music</option>
+              <option value="soundcloud">SoundCloud</option>
+              <option value="jiosaavn">JioSaavn</option>
+            </select>
+          </label>
+          <label class="btn upload-btn">
+            Pick Local Audio / MP3s
+            <input id="musicFilesInput" type="file" accept="audio/*" multiple class="hidden" />
+          </label>
+        </div>
+        <audio id="musicAudio" class="hidden"></audio>
         <div class="now-playing">
           <span class="label">NOW PLAYING</span>
-          <strong id="trackLabel">Spotify</strong>
+          <strong id="trackLabel">Music Hub</strong>
         </div>
         <div class="btn-row">
           <button id="spPrevBtn" class="btn" type="button">Prev</button>
@@ -143,8 +162,8 @@
           <button id="spNextBtn" class="btn" type="button">Next</button>
         </div>
         <form id="spotifyForm" class="inline-form">
-          <input id="spotifyQuery" type="text" placeholder="Song name or Spotify link..." />
-          <button class="btn" type="submit">Play</button>
+          <input id="spotifyQuery" type="text" placeholder="Song name, audio URL, or music link..." />
+          <button class="btn" type="submit">Open / Play</button>
         </form>
       </section>
 
@@ -177,7 +196,8 @@
           <label>
             <span>Gemini Vision Model</span>
             <select id="modelSelect">
-              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Fastest)</option>
+              <option value="gemini-flash-lite-latest">gemini-flash-lite-latest (Fastest)</option>
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
               <option value="gemma-4-26b-a4b-it">gemma-4-26b-a4b-it</option>
             </select>
@@ -192,6 +212,53 @@
       </section>
     </aside>
   </main>
+
+  <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="authTitle">Sign In &amp; Sync Anywhere</h2>
+        <button id="closeAuthBtn" class="btn" type="button">Close</button>
+      </div>
+      <p class="helper">
+        Sign in to sync your saved faces, music preferences, and glasses settings across phone, laptop, and cloud.
+      </p>
+
+      <div id="authSignedOutView" class="stack-form">
+        <label>
+          <span>Username or Email</span>
+          <input id="authUserInput" type="text" placeholder="e.g. prithual or name@example.com" autocomplete="username" />
+        </label>
+        <label>
+          <span>Password (min 6 chars)</span>
+          <input id="authPassInput" type="password" placeholder="Enter password..." autocomplete="current-password" />
+        </label>
+        <div class="btn-row">
+          <button id="loginBtn" class="btn btn-primary" type="button">Sign In</button>
+          <button id="registerBtn" class="btn btn-accent" type="button">Create Account</button>
+        </div>
+      </div>
+
+      <div id="authSignedInView" class="stack-form hidden">
+        <div class="now-playing">
+          <span class="label">SIGNED IN AS</span>
+          <strong id="authUserLabel">—</strong>
+        </div>
+        <div class="btn-row">
+          <button id="syncNowBtn" class="btn btn-primary" type="button">Sync Now</button>
+          <button id="logoutBtn" class="btn" type="button">Sign Out</button>
+        </div>
+      </div>
+
+      <div class="btn-row" style="margin-top: 12px;">
+        <button id="exportProfileBtn" class="btn" type="button">Export Backup</button>
+        <label class="btn upload-btn">
+          Import Backup
+          <input id="importProfileInput" type="file" accept="application/json" class="hidden" />
+        </label>
+      </div>
+      <p id="authMsg" class="helper" style="margin-top: 10px;"></p>
+    </div>
+  </div>
 
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>

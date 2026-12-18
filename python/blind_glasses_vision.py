@@ -45,6 +45,7 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 FALLBACK_MODELS = [
+    "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemma-4-26b-a4b-it",
@@ -174,11 +175,35 @@ class SpotifyController:
     def current_name(self) -> str:
         return self._track_label
 
-    def start(self, query: str | None = None) -> None:
-        if platform.system() != "Darwin":
-            print("[SPOTIFY] macOS required for automatic Spotify control.")
+    def _send_windows_media_key(self, vk_code: int) -> None:
+        if platform.system() != "Windows":
             return
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            user32.keybd_event(vk_code, 0, 0, 0)
+            user32.keybd_event(vk_code, 0, 2, 0)
+        except Exception:
+            pass
+
+    def start(self, query: str | None = None) -> None:
         self.enabled = True
+        if os.getenv("RENDER"):
+            return
+        sys_name = platform.system()
+        if sys_name == "Windows":
+            if query:
+                import webbrowser
+
+                q = query.strip()
+                url = q if q.startswith(("http://", "https://", "spotify:")) else f"https://open.spotify.com/search/{urllib.parse.quote(q)}"
+                webbrowser.open(url)
+            else:
+                self._send_windows_media_key(0xB3)
+            return
+        if sys_name != "Darwin":
+            return
 
         def _launch():
             subprocess.run(["open", "-a", "Spotify"], check=False)
@@ -207,6 +232,11 @@ class SpotifyController:
 
     def toggle_play_pause(self) -> None:
         self.enabled = True
+        if os.getenv("RENDER"):
+            return
+        if platform.system() == "Windows":
+            self._send_windows_media_key(0xB3)
+            return
         self._bg(
             'if application "Spotify" is not running then\n'
             '  tell application "Spotify" to activate\n'
@@ -218,12 +248,22 @@ class SpotifyController:
 
     def next_track(self) -> None:
         self.enabled = True
+        if os.getenv("RENDER"):
+            return
+        if platform.system() == "Windows":
+            self._send_windows_media_key(0xB0)
+            return
         self._bg('if application "Spotify" is running then tell application "Spotify" to next track')
         self._last_poll = 0.0
         print("[SPOTIFY] Next track")
 
     def previous_track(self) -> None:
         self.enabled = True
+        if os.getenv("RENDER"):
+            return
+        if platform.system() == "Windows":
+            self._send_windows_media_key(0xB1)
+            return
         self._bg('if application "Spotify" is running then tell application "Spotify" to previous track')
         self._last_poll = 0.0
         print("[SPOTIFY] Previous track")
